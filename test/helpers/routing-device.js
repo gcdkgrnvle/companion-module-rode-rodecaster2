@@ -60,6 +60,35 @@ export class RoutingDevice extends EventEmitter {
 		return this.prop(path, name)
 	}
 
+	/** Same contract as RodecasterDevice.connectionGuard: throws once the tree, layout or readiness changes. */
+	connectionGuard() {
+		const tree = this.tree
+		const layout = this.layout
+		return () => {
+			if (!this.ready || this.tree !== tree || this.layout !== layout)
+				throw new Error('desk connection or layout changed')
+		}
+	}
+
+	/** One-at-a-time operations like RodecasterDevice.queueOperation (without capacity or priority). */
+	queueOperation(run) {
+		const guard = this.connectionGuard()
+		try {
+			guard()
+		} catch (error) {
+			return Promise.reject(error)
+		}
+		this.operations ??= Promise.resolve()
+		const result = this.operations.then(async () => {
+			guard()
+			const value = await run(guard)
+			guard()
+			return value
+		})
+		this.operations = result.catch(() => {})
+		return result
+	}
+
 	async write(path, name, value, guard) {
 		guard?.()
 		if (!this.ready) throw new Error('desk disconnected')

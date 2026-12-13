@@ -109,7 +109,7 @@ export class DeskApiResources {
 		this.queue = Promise.resolve()
 	}
 
-	/** Keep toggle/delta reads, writes and their response snapshots in request order. */
+	/** Keep API requests and their response snapshots in request order; desk writes run on the device queue. */
 	handle(method, path, body = {}) {
 		const route = ROUTES.find(([verb, pattern]) => verb === method && pattern.test(path))
 		if (!route) return Promise.reject(routingError('not found', 404))
@@ -133,7 +133,10 @@ export class DeskApiResources {
 				throw routingError(device.ready ? 'desk connection or layout changed' : 'desk disconnected', 503)
 			}
 		}
-		const operation = this.queue.then(async () => {
+		// Panic is a priority operation on the device queue; do not hold it
+		// behind earlier API requests (a long preset load, for example).
+		const panic = route[2] === 'editPanic'
+		const operation = (panic ? Promise.resolve() : this.queue).then(async () => {
 			guard()
 			try {
 				const result = await this[route[2]](...args, body)
@@ -144,7 +147,7 @@ export class DeskApiResources {
 				throw error
 			}
 		})
-		this.queue = operation.catch(() => {})
+		if (!panic) this.queue = operation.catch(() => {})
 		return operation
 	}
 
@@ -271,9 +274,14 @@ export class DeskApiResources {
 
 	async editStrip(strip, operation, body) {
 		const i = index(strip, this.device.stripCount, 'strip')
-		if (operation === 'mute') await this.device.setStripMute(i, toggle(body, this.device.strip(i).muted))
-		else if (operation === 'listen') await this.device.setStripCue(i, toggle(body, this.device.strip(i).cued))
-		else {
+		// Validate now; resolve toggles on the device write queue, after earlier presses.
+		if (operation === 'mute') {
+			toggle(body, false)
+			await this.device.setStripMute(i, () => toggle(body, this.device.strip(i).muted))
+		} else if (operation === 'listen') {
+			toggle(body, false)
+			await this.device.setStripCue(i, () => toggle(body, this.device.strip(i).cued))
+		} else {
 			const edit = levelEdit(body)
 			if (!this.device.levelControlEnabled)
 				throw routingError('level control disabled; enable it in the connection settings', 409)
@@ -291,8 +299,8 @@ export class DeskApiResources {
 
 	monitor() {
 		return {
-			level: this.device.monitorLevel,
-			levelPct: Math.round(this.device.monitorLevel * 100),
+			level: this.device.monitorTargetLevel,
+			levelPct: Math.round(this.device.monitorTargetLevel * 100),
 			muted: this.device.monitorMuted,
 			autoMute: this.device.monitorAutoMute,
 			autoMuteActive: this.device.monitorAutoMuteActive,
@@ -300,8 +308,10 @@ export class DeskApiResources {
 	}
 
 	async editMonitor(operation, body) {
-		if (operation === 'mute') await this.device.setMonitorMute(toggle(body, this.device.monitorMuted))
-		else {
+		if (operation === 'mute') {
+			toggle(body, false)
+			await this.device.setMonitorMute(() => toggle(body, this.device.monitorMuted))
+		} else {
 			const edit = levelEdit(body)
 			if (edit.level !== undefined) await this.device.setMonitorLevel(edit.level)
 			else await this.device.stepMonitorLevel(edit.delta)
@@ -317,7 +327,8 @@ export class DeskApiResources {
 	}
 
 	async headphonesOff(body) {
-		await this.device.setHeadphonesOff(toggle(body, this.device.headphonesOff))
+		toggle(body, false)
+		await this.device.setHeadphonesOff(() => toggle(body, this.device.headphonesOff))
 		return this.headphones()
 	}
 
@@ -337,17 +348,19 @@ export class DeskApiResources {
 	}
 
 	async editBluetooth(operation, body) {
-		if (operation === 'mute') await this.device.setBluetoothMute(toggle(body, this.device.bluetoothMuted))
-		else {
+		if (operation === 'mute') {
+			toggle(body, false)
+			await this.device.setBluetoothMute(() => toggle(body, this.device.bluetoothMuted))
+		} else {
 			const edit = levelEdit(body)
-			await this.device.setBluetoothLevel(edit.level ?? this.device.bluetoothLevel + edit.delta)
+			await this.device.setBluetoothLevel(edit.level ?? (() => this.device.bluetoothLevel + edit.delta))
 		}
 		return this.bluetooth()
 	}
 
 	recorder() {
 		return {
-			state: ['stopped', 'paused', 'recording'][this.device.recordState] ?? 'stopped',
+			state: ['stopped', 'paused', 'recording'][this.device.recordToggleState] ?? 'stopped',
 			elapsedMs: Math.floor(this.device.recordElapsedSeconds * 1000),
 		}
 	}
@@ -389,10 +402,8 @@ export class DeskApiResources {
 		fields(body, ['bank', 'delta'])
 		if (Object.hasOwn(body, 'bank') === Object.hasOwn(body, 'delta'))
 			throw routingError('provide exactly one of bank or delta')
-		const bank = Object.hasOwn(body, 'bank')
-			? number(body.bank, 1, 8, 'bank', true) - 1
-			: (((this.device.padBank + number(body.delta, -8, 8, 'delta', true)) % 8) + 8) % 8
-		await this.device.setPadBank(bank)
+		if (Object.hasOwn(body, 'bank')) await this.device.setPadBank(number(body.bank, 1, 8, 'bank', true) - 1)
+		else await this.device.stepPadBank(number(body.delta, -8, 8, 'delta', true))
 		return this.pads()
 	}
 
@@ -411,7 +422,8 @@ export class DeskApiResources {
 		const i = index(slot, this.device.fxSlotCount, 'slot')
 		const name = effect === 'megaphone' ? 'distortion' : effect.endsWith('On') ? effect.slice(0, -2) : effect
 		if (!Object.hasOwn(EFFECTS, name)) throw routingError('unknown effect')
-		await this.device.setFx(i, EFFECTS[name], toggle(body, this.device.fxOn(i, EFFECTS[name])))
+		toggle(body, false)
+		await this.device.setFx(i, EFFECTS[name], () => toggle(body, this.device.fxOn(i, EFFECTS[name])))
 		return this.fxSlot(i)
 	}
 

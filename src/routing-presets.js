@@ -1,7 +1,14 @@
-/** Saved routing snapshots and one queue shared by HTTP and Companion actions. */
+/** Saved routing snapshots; every routing edit runs on the device's shared write queue. */
 import { randomUUID } from 'node:crypto'
 import { MixOutput, Source } from './protocol/names.js'
-import { requireRoutingReady, routingError, routingState, setCellLevel, setCellState, setMode } from './routing.js'
+import {
+	requireRoutingReady,
+	routingError,
+	routingState,
+	writeCellLevel,
+	writeCellState,
+	writeMode,
+} from './routing.js'
 
 const STATES = ['link', 'unlink', 'off']
 const LEVEL_TOLERANCE = 0.005
@@ -87,21 +94,6 @@ function snapshot(device) {
 	}))
 }
 
-function guardedDevice(device, guard) {
-	return new Proxy(device, {
-		get(target, key) {
-			if (key === 'write')
-				return async (path, name, value) => {
-					guard()
-					await target.write(path, name, value, guard)
-					guard()
-				}
-			const value = Reflect.get(target, key)
-			return typeof value === 'function' ? value.bind(target) : value
-		},
-	})
-}
-
 function matches(outputs, current) {
 	return (
 		outputs.length === current.length &&
@@ -129,30 +121,55 @@ export class RoutingController {
 		this.device = device
 		this.presets = parseRoutingPresets(presets)
 		this.onPresetsChanged = onPresetsChanged
-		this.queue = Promise.resolve()
 	}
 
-	/** A rejected request never prevents later edits, and readiness is checked when work starts. */
+	/**
+	 * Run one routing request as a single operation on the device's write queue,
+	 * so preset loads and cell edits never interleave with Companion actions,
+	 * desk API writes or each other. Panic still runs before waiting work.
+	 * Connection or layout changes are reported as 503.
+	 */
 	enqueue(operation) {
-		const connectionGuard = this.device.ready ? this.device.connectionGuard?.() : null
-		const tree = this.device.tree
-		const layout = this.device.layout
-		const guard = () => {
-			requireRoutingReady(this.device)
-			if (this.device.tree !== tree || this.device.layout !== layout)
-				throw routingError('desk connection or layout changed', 503)
+		const device = this.device
+		try {
+			requireRoutingReady(device)
+		} catch (error) {
+			return Promise.reject(error)
+		}
+		const tree = device.tree
+		const layout = device.layout
+		const connectionGuard = device.connectionGuard()
+		const routingGuard = () => {
+			requireRoutingReady(device)
 			try {
-				connectionGuard?.()
+				connectionGuard()
 			} catch {
 				throw routingError('desk connection or layout changed', 503)
 			}
+			if (device.tree !== tree || device.layout !== layout) throw routingError('desk connection or layout changed', 503)
 		}
-		const result = this.queue.then(() => {
-			guard()
-			return operation(guardedDevice(this.device, guard))
+		let queued
+		try {
+			queued = device.queueOperation(async (operationGuard) => {
+				const guard = () => {
+					routingGuard()
+					try {
+						operationGuard()
+					} catch {
+						throw routingError('desk connection or layout changed', 503)
+					}
+				}
+				guard()
+				return operation(guard)
+			})
+		} catch (error) {
+			return Promise.reject(error)
+		}
+		return queued.catch((error) => {
+			// The queue rejects waiting work with a plain error when the desk goes away.
+			if (error?.statusCode === undefined) routingGuard()
+			throw error
 		})
-		this.queue = result.catch(() => {})
-		return result
 	}
 
 	listPresets() {
@@ -221,26 +238,26 @@ export class RoutingController {
 	}
 
 	setMode(output, mode) {
-		return this.enqueue(async (device) => {
+		return this.enqueue(async (guard) => {
 			if (!validIndex(output, this.device.layout.mixCountPerSource)) throw routingError('invalid output index')
 			if (![0, 1, 2].includes(mode)) throw routingError('mode must be 0, 1 or 2')
 			const current = routingState(this.device).outputs[output]
 			if (current.mode === null) throw routingError(`output ${output} has no routing mode`)
-			if (current.mode !== mode) await setMode(device, output, mode)
+			if (current.mode !== mode) await writeMode(this.device, output, mode, guard)
 		})
 	}
 
 	/** Unlink alone keeps the disabled flags; wake an off send through the proven link sequence. */
-	async changeState(device, source, output, state, currentState) {
+	async changeState(guard, source, output, state, currentState) {
 		if (state === currentState) return false
 		const relinked = state === 'link' || (currentState === 'off' && state === 'unlink')
-		if (currentState === 'off' && state === 'unlink') await setCellState(device, source, output, 'link')
-		await setCellState(device, source, output, state)
+		if (currentState === 'off' && state === 'unlink') await writeCellState(this.device, source, output, 'link', guard)
+		await writeCellState(this.device, source, output, state, guard)
 		return relinked
 	}
 
 	setCell(source, output, options) {
-		return this.enqueue(async (device) => {
+		return this.enqueue(async (guard) => {
 			if (!validIndex(output, this.device.layout.mixCountPerSource)) throw routingError('invalid output index')
 			if (!validIndex(source, this.device.layout.sourceCount)) throw routingError('invalid source index')
 			if (!options || typeof options !== 'object' || Array.isArray(options)) throw routingError('invalid cell edit')
@@ -253,14 +270,14 @@ export class RoutingController {
 			const cell = currentOutput.cells.find((entry) => entry.source === source)
 			if (!cell) throw routingError('routing cell not found')
 			let relinked = false
-			if (state !== undefined) relinked = await this.changeState(device, source, output, state, cellState(cell))
+			if (state !== undefined) relinked = await this.changeState(guard, source, output, state, cellState(cell))
 			if (level !== undefined && (relinked || Math.abs(level - cell.level) > 0.0000005))
-				await setCellLevel(device, source, output, level)
+				await writeCellLevel(this.device, source, output, level, guard)
 		})
 	}
 
 	loadPreset(id) {
-		return this.enqueue(async (device) => {
+		return this.enqueue(async (guard) => {
 			const preset = this.findPreset(id)
 			const outputs = cleanOutputs(preset.outputs)
 			const current = snapshot(this.device)
@@ -274,19 +291,20 @@ export class RoutingController {
 				const actual = current[output.output]
 				let mode = actual.mode
 				if ((output.mode === 2 || mode === 2) && mode !== 2) {
-					await setMode(device, output.output, 2)
+					await writeMode(this.device, output.output, 2, guard)
 					mode = 2
 				}
 				const relinked = new Set()
 				for (const cell of output.cells) {
-					if (await this.changeState(device, cell.source, output.output, cell.state, actual.cells[cell.source].state))
+					if (await this.changeState(guard, cell.source, output.output, cell.state, actual.cells[cell.source].state))
 						relinked.add(cell.source)
 				}
 				for (const cell of output.cells) {
 					if (relinked.has(cell.source) || Math.abs(cell.level - actual.cells[cell.source].level) > 0.0000005)
-						await setCellLevel(device, cell.source, output.output, cell.level)
+						await writeCellLevel(this.device, cell.source, output.output, cell.level, guard)
 				}
-				if (output.mode !== null && mode !== output.mode) await setMode(device, output.output, output.mode)
+				if (output.mode !== null && mode !== output.mode)
+					await writeMode(this.device, output.output, output.mode, guard)
 			}
 		})
 	}

@@ -73,42 +73,89 @@ function cellPath(dev, source, output) {
 	return p
 }
 
-/** @param {import('./device.js').RodecasterDevice} dev @param {number} output @param {number} mode */
-export async function setMode(dev, output, mode) {
+function validateMode(dev, output, mode) {
 	requireRoutingReady(dev)
 	validateIndex(output, dev.layout.mixCountPerSource, 'output')
 	if (![0, 1, 2].includes(mode)) throw routingError('mode must be 0, 1 or 2')
+}
+
+function validateState(state) {
+	if (!['link', 'unlink', 'off'].includes(state)) throw routingError('state must be link, unlink or off')
+}
+
+function validateLevel(level) {
+	if (typeof level !== 'number' || !Number.isFinite(level) || level < 0 || level > 1)
+		throw routingError('level must be a number from 0 to 1')
+}
+
+/*
+ * The set* functions below each queue one operation on the device's shared
+ * write queue. The write* functions are their unqueued bodies for callers
+ * already running inside a queued operation (routing presets): they must be
+ * given that operation's guard and must never call a set* function.
+ */
+
+/** @param {import('./device.js').RodecasterDevice} dev @param {number} output @param {number} mode */
+export async function setMode(dev, output, mode) {
+	validateMode(dev, output, mode)
+	await dev.queueOperation((guard) => writeMode(dev, output, mode, guard))
+}
+
+/** @param {import('./device.js').RodecasterDevice} dev @param {number} output @param {number} mode @param {() => void} guard */
+export async function writeMode(dev, output, mode, guard) {
+	guard()
+	validateMode(dev, output, mode)
 	const p = mixMinusPath(dev, output)
 	if (!p) throw routingError(`no MIXMINUSES node for output ${output}`)
-	await dev.write(p, 'outputMixMinus', V.int(mode))
+	await dev.write(p, 'outputMixMinus', V.int(mode), guard)
+	guard()
 	dev.emit('update', 'monitor')
 }
 
 /** @param {import('./device.js').RodecasterDevice} dev @param {number} source @param {number} output @param {'link'|'unlink'|'off'} state */
 export async function setCellState(dev, source, output, state) {
-	if (!['link', 'unlink', 'off'].includes(state)) throw routingError('state must be link, unlink or off')
+	validateState(state)
+	cellPath(dev, source, output)
+	await dev.queueOperation((guard) => writeCellState(dev, source, output, state, guard))
+}
+
+/** @param {import('./device.js').RodecasterDevice} dev @param {number} source @param {number} output @param {'link'|'unlink'|'off'} state @param {() => void} guard */
+export async function writeCellState(dev, source, output, state, guard) {
+	guard()
+	validateState(state)
 	const p = cellPath(dev, source, output)
 	if (state === 'off') {
-		await dev.write(p, 'mixDisabled', V.bool(true))
-		await dev.write(p, 'mixMute', V.bool(true))
+		await dev.write(p, 'mixDisabled', V.bool(true), guard)
+		await dev.write(p, 'mixMute', V.bool(true), guard)
 	} else if (state === 'link') {
-		await dev.write(p, 'mixDisabled', V.bool(false))
-		await dev.write(p, 'mixMute', V.bool(false))
-		await dev.write(p, 'mixLinkRequest', pressValue())
+		await dev.write(p, 'mixDisabled', V.bool(false), guard)
+		await dev.write(p, 'mixMute', V.bool(false), guard)
+		await dev.write(p, 'mixLinkRequest', pressValue(), guard)
+		guard()
 		dev.tree.getByPath(p)?.properties.set('mixLink', V.bool(true))
-	} else if (state === 'unlink') {
-		await dev.write(p, 'mixUnlinkRequest', pressValue())
+	} else {
+		await dev.write(p, 'mixUnlinkRequest', pressValue(), guard)
+		guard()
 		dev.tree.getByPath(p)?.properties.set('mixLink', V.bool(false))
-	} else throw new Error('state must be link, unlink or off')
+	}
+	guard()
 	dev.emit('update', 'strips')
 }
 
 /** @param {import('./device.js').RodecasterDevice} dev @param {number} source @param {number} output @param {number} level 0..1 */
 export async function setCellLevel(dev, source, output, level) {
-	if (typeof level !== 'number' || !Number.isFinite(level) || level < 0 || level > 1)
-		throw routingError('level must be a number from 0 to 1')
+	validateLevel(level)
+	cellPath(dev, source, output)
+	await dev.queueOperation((guard) => writeCellLevel(dev, source, output, level, guard))
+}
+
+/** @param {import('./device.js').RodecasterDevice} dev @param {number} source @param {number} output @param {number} level 0..1 @param {() => void} guard */
+export async function writeCellLevel(dev, source, output, level, guard) {
+	guard()
+	validateLevel(level)
 	const p = cellPath(dev, source, output)
 	const cur = parseMixLevel(dev.propString(p, 'mixLevelWithAnchor')) ?? { level: 0, anchor: 0 }
-	await dev.write(p, 'mixLevelWithAnchor', V.string(formatMixLevel(clamp01(level), cur.anchor)))
+	await dev.write(p, 'mixLevelWithAnchor', V.string(formatMixLevel(clamp01(level), cur.anchor)), guard)
+	guard()
 	dev.emit('update', 'strips')
 }

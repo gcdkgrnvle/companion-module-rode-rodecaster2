@@ -274,11 +274,22 @@ test('headphone mix mutes and all-off writes use existing recovery-aware device 
 	assert.equal((await request('PUT', '/headphones/off', { value: 'toggle' })).allOff, false)
 })
 
-test('recorder requests update state and clock without an echo, marker preserves state', async () => {
+test('recorder requests report the requested state, the clock follows the desk, marker preserves state', async () => {
 	const { request, device, transport } = setup()
 	let now = 1000
 	device.clock.now = () => now
 	assert.deepEqual(await request('GET', '/recorder'), { state: 'stopped', elapsedMs: 0 })
+	// Without a desk echo the reply shows the acknowledged request; time only
+	// runs once the desk confirms its recordState (the write-queue model).
+	assert.deepEqual(await request('POST', '/recorder/record'), { state: 'recording', elapsedMs: 0 })
+	assert.equal(device.recordState, 0)
+	now += 1000
+	assert.deepEqual(await request('GET', '/recorder'), { state: 'recording', elapsedMs: 0 })
+	transport.afterWrite = async (change) => {
+		if (change.name !== 'requestRecordState') return
+		device.tree.getByPath(device.recorderPath).properties.set('recordState', change.value)
+		device.onChange({ path: device.recorderPath, name: 'recordState', value: change.value })
+	}
 	assert.deepEqual(await request('POST', '/recorder/record'), { state: 'recording', elapsedMs: 0 })
 	now += 1234
 	assert.deepEqual(await request('POST', '/recorder/pause'), { state: 'paused', elapsedMs: 1234 })
@@ -591,16 +602,51 @@ test('API panic toggle resolves after an overlapping Companion release has compl
 test('queued API panic cannot create a snapshot on a replacement connection', async () => {
 	const { device, transport, api } = setup()
 	let release
-	device.panicQueue = new Promise((resolve) => {
-		release = resolve
-	})
+	const held = device.queueOperation(
+		() =>
+			new Promise((resolve) => {
+				release = resolve
+			}),
+	)
 	const toggle = api.handle('PUT', '/panic', { value: 'toggle' })
 	await new Promise(setImmediate)
 	device.connectionGeneration++
 	release()
+	await assert.rejects(held)
 	await assert.rejects(toggle, { statusCode: 503 })
 	assert.equal(device.panicActive, false)
 	assert.equal(transport.writes.length, 0)
+})
+
+test('API Bluetooth mute, Companion Bluetooth mute and a preset load share the device write queue', async () => {
+	const { device, transport, api, request } = setup()
+	const saved = await request('POST', '/routing/presets', { name: 'Desk mix' })
+	await request('PATCH', '/routing/outputs/hp1/sources/mic1', { state: 'off' })
+	const before = transport.writes.length
+	let release
+	const held = device.queueOperation(
+		() =>
+			new Promise((resolve) => {
+				release = resolve
+			}),
+	)
+	// A Companion press, then an API toggle and a preset load, all behind the held write.
+	const companion = device.setBluetoothMute(true)
+	const apiToggle = api.handle('PUT', '/bluetooth/mute', { value: 'toggle' })
+	const load = api.handle('POST', `/routing/presets/${saved.presets[0].id}/load`)
+	await new Promise(setImmediate)
+	assert.equal(transport.writes.length, before)
+	release()
+	await held
+	await companion
+	// The toggle resolves on the queue, after the Companion mute, not at request time.
+	assert.equal((await apiToggle).body.muted, false)
+	assert.equal((await load).body.active, 'Desk mix')
+	const names = transport.writes.slice(before).map((write) => write.name)
+	assert.deepEqual(names.slice(0, 2), ['outputBTMute', 'outputBTMute'])
+	assert.ok(names.slice(2).length > 0)
+	assert.ok(names.slice(2).every((name) => name.startsWith('mix')))
+	assert.equal(device.bluetoothMuted, false)
 })
 
 test('partial encoder failures retain acknowledged ticks for the next level delta', async () => {
@@ -615,8 +661,12 @@ test('partial encoder failures retain acknowledged ticks for the next level delt
 	}
 	await assert.rejects(api.handle('PUT', '/monitor/level', { level: 0.55 }), /synthetic third tick failure/)
 	assert.equal(transport.writes.length, 2)
-	assert.equal(device.monitorLevel, 0.52)
-	assert.deepEqual(updates, [0.51, 0.52])
+	// Two acknowledged ticks are kept as the target; the confirmed level and
+	// feedback wait for the desk's outputMonLevel push (the write-queue model).
+	assert.equal(device.monitorTargetLevel, 0.52)
+	assert.equal(device.monitorLevel, 0.5)
+	assert.deepEqual(updates, [])
+	assert.equal((await request('GET', '/monitor')).level, 0.52)
 	transport.beforeWrite = async () => {}
 	assert.equal((await request('PUT', '/monitor/level', { delta: 0.01 })).level, 0.53)
 	assert.equal(transport.writes.length, 3)
