@@ -421,7 +421,8 @@ export class RodecasterDevice extends EventEmitter {
 			guard()
 			const queue = priority ? this.priorityOperations : this.operationQueue
 			const capacity = priority ? PANIC_QUEUE_CAPACITY : OPERATION_QUEUE_CAPACITY
-			if (queue.length >= capacity) throw new Error(`${priority ? 'panic' : 'operation'} queue is full`)
+			if (queue.length >= capacity)
+				throw Object.assign(new Error(`${priority ? 'panic' : 'operation'} queue is full`), { statusCode: 503 })
 			queue.push({ run, guard, resolve, reject })
 			void this.drainOperations()
 		})

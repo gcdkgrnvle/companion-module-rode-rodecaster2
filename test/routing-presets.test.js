@@ -391,3 +391,17 @@ test('routing primitives reject invalid values without coercing or clamping them
 	await assert.rejects(setCellState(device, 0, 0, 'off'), { statusCode: 503 })
 	await assert.rejects(setCellLevel(device, 0, 0, 0.5), { statusCode: 503 })
 })
+
+test('a full desk queue or a failed desk write answers 503, never a client error', async () => {
+	const { device, routing } = pair()
+	device.queueOperation = () => Promise.reject(new Error('operation queue is full'))
+	await assert.rejects(routing.savePreset('Busy'), (error) => error.statusCode === 503)
+
+	const other = pair()
+	const saved = await other.routing.savePreset('Studio')
+	other.device.setCell(18, 12, { state: 'off', level: 0.37, anchor: 0.9 })
+	other.device.write = async () => {
+		throw new Error('HID write failed')
+	}
+	await assert.rejects(other.routing.loadPreset(saved.id), (error) => error.statusCode === 503)
+})

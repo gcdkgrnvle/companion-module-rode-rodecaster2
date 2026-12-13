@@ -167,8 +167,11 @@ export class RoutingController {
 		}
 		return queued.catch((error) => {
 			// The queue rejects waiting work with a plain error when the desk goes away.
-			if (error?.statusCode === undefined) routingGuard()
-			throw error
+			if (error?.statusCode !== undefined) throw error
+			routingGuard()
+			// The desk is still there: a plain error is a full queue or a failed
+			// desk write, which is the desk's trouble, not a bad request.
+			throw routingError(error instanceof Error ? error.message : String(error), 503)
 		})
 	}
 
@@ -197,7 +200,10 @@ export class RoutingController {
 			await this.onPresetsChanged(structuredClone(presets))
 		} catch (error) {
 			this.presets = previous
-			throw error
+			// Keep the earlier answer for a failed save of the settings (400), so
+			// only desk trouble becomes 503 in enqueue.
+			if (error?.statusCode !== undefined) throw error
+			throw routingError(error instanceof Error ? error.message : String(error))
 		}
 	}
 
