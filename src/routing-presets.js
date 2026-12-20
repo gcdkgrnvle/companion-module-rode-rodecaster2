@@ -2,7 +2,9 @@
 import { randomUUID } from 'node:crypto'
 import { MixOutput, Source } from './protocol/names.js'
 import {
+	requireNoBorrowedSends,
 	requireRoutingReady,
+	requireSendNotBorrowed,
 	routingError,
 	routingState,
 	writeCellLevel,
@@ -209,7 +211,9 @@ export class RoutingController {
 
 	savePreset(name) {
 		return this.enqueue(async () => {
-			const preset = { id: randomUUID(), name: this.checkName(name), outputs: cleanOutputs(snapshot(this.device)) }
+			const cleanName = this.checkName(name)
+			requireNoBorrowedSends(this.device, 'save a routing preset')
+			const preset = { id: randomUUID(), name: cleanName, outputs: cleanOutputs(snapshot(this.device)) }
 			await this.persist([...this.presets, preset])
 			return { id: preset.id, name: preset.name }
 		})
@@ -267,14 +271,21 @@ export class RoutingController {
 			if (!validIndex(output, this.device.layout.mixCountPerSource)) throw routingError('invalid output index')
 			if (!validIndex(source, this.device.layout.sourceCount)) throw routingError('invalid source index')
 			if (!options || typeof options !== 'object' || Array.isArray(options)) throw routingError('invalid cell edit')
-			const { state, level } = options
+			const { state, level, ensureCustom = false } = options
 			if (state === undefined && level === undefined) throw routingError('provide state or level')
 			if (state !== undefined && !STATES.includes(state)) throw routingError('state must be link, unlink or off')
 			if (level !== undefined && !validLevel(level)) throw routingError('level must be a number from 0 to 1')
+			if (typeof ensureCustom !== 'boolean') throw routingError('ensureCustom must be a boolean')
 			const currentOutput = routingState(this.device).outputs[output]
-			if (currentOutput.mode !== 2) throw routingError('select Custom before editing routing cells')
+			if (ensureCustom) {
+				if (currentOutput.mode === null) throw routingError(`output ${output} has no routing mode`)
+			} else if (currentOutput.mode !== 2) {
+				throw routingError('select Custom before editing routing cells')
+			}
 			const cell = currentOutput.cells.find((entry) => entry.source === source)
 			if (!cell) throw routingError('routing cell not found')
+			requireSendNotBorrowed(this.device, source, output)
+			if (ensureCustom && currentOutput.mode !== 2) await writeMode(this.device, output, 2, guard)
 			let relinked = false
 			if (state !== undefined) relinked = await this.changeState(guard, source, output, state, cellState(cell))
 			if (level !== undefined && (relinked || Math.abs(level - cell.level) > 0.0000005))
@@ -293,6 +304,7 @@ export class RoutingController {
 				if (!actual || output.cells.length !== actual.cells.length || (output.mode === null) !== (actual.mode === null))
 					throw routingError('preset does not match the connected desk routing layout')
 			}
+			requireNoBorrowedSends(this.device, 'load a routing preset')
 			for (const output of outputs) {
 				const actual = current[output.output]
 				let mode = actual.mode

@@ -1,6 +1,6 @@
 # Handover: RØDECaster Companion module
 
-Last updated: 2026-12-13 by Claude (proposal adds the 2026-12-20 branch line)
+Last updated: 2026-12-23 by Claude (merged gemini/fix-routing)
 
 ## What it is
 
@@ -11,7 +11,7 @@ Lets Tony control his RØDECaster Pro II audio desk from Stream Deck through Bit
 - Controls, individual headphone mute, the browser routing page and saved routing setups are implemented.
 - The current branch is `codex/desk-api`; it adds a key-protected web interface for other apps, including full desk-state replies.
 - 2026-12-13: `main` now holds both versions (merge `acd6dff`, 551 tests and the format check pass): every desk write, including the web interface, routing page, saved setups and Bluetooth mute, runs on one write queue, and pad presses use the press/release transactions. Not yet on the desk: the checkout on claude stays on `codex/desk-api` so the developer module on cachyos keeps running the tested code until a desk check.
-- 2026-12-20 (Gemini, branch `gemini/fix-routing-2026-12-20`, not merged): routing cell edits, preset saves and loads wait on the shared queue and reject borrowed channels (409); routing `mixMute` writes reconcile `headphoneMutes` (560 tests pass per its own HANDOFF; not re-run here).
+- 2026-12-20 (`gemini/fix-routing-2026-12-20`): routing cell edits, preset saves and preset loads now wait on the shared queue and reject borrowed channels (409) without mutating the desk, and routing `mixMute` writes reconcile `headphoneMutes` and refresh monitor feedback (560 tests pass).
 - Notes record this branch running as a Companion developer module on cachyos, with Stream Deck buttons using it (unverified).
 - A startup repair no longer relinks a send that was borrowed again while the repair was running. The fix has a test and is on `main` (`ed9c451`) and on `codex/desk-api` (`7b41f19`, 2026-11-23). Companion on cachyos loaded it on 2026-11-23 at 05:05 (module log: initialized, desk opened, 9 strips, no error; the routing endpoint answers). No hardware test was done.
 - It is not in the Companion module store. Duo, macOS and Windows support remain untested; linked routing-level changes still need hardware checks.

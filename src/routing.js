@@ -21,6 +21,29 @@ export function requireRoutingReady(dev) {
 	if (!dev.ready) throw routingError('desk disconnected', 503)
 }
 
+export function isSendBorrowed(dev, source, output) {
+	if (typeof dev.isSendBorrowed === 'function') return dev.isSendBorrowed(source, output)
+	if (!dev.borrowed) return false
+	for (const entry of dev.borrowed.values()) {
+		if (entry.source === source && entry.mixes.includes(output)) return true
+	}
+	return false
+}
+
+export function hasBorrowedSends(dev) {
+	return (dev.borrowed?.size ?? 0) > 0
+}
+
+export function requireSendNotBorrowed(dev, source, output) {
+	if (isSendBorrowed(dev, source, output))
+		throw routingError('channel is borrowed for level control; release or restore faders first', 409)
+}
+
+export function requireNoBorrowedSends(dev, action) {
+	if (hasBorrowedSends(dev))
+		throw routingError(`cannot ${action} while a channel is borrowed; restore faders first`, 409)
+}
+
 function validateIndex(value, count, name) {
 	if (!Number.isInteger(value) || value < 0 || value >= count)
 		throw routingError(`${name} must be an integer from 0 to ${count - 1}`)
@@ -124,22 +147,34 @@ export async function writeCellState(dev, source, output, state, guard) {
 	guard()
 	validateState(state)
 	const p = cellPath(dev, source, output)
-	if (state === 'off') {
-		await dev.write(p, 'mixDisabled', V.bool(true), guard)
-		await dev.write(p, 'mixMute', V.bool(true), guard)
-	} else if (state === 'link') {
-		await dev.write(p, 'mixDisabled', V.bool(false), guard)
-		await dev.write(p, 'mixMute', V.bool(false), guard)
-		await dev.write(p, 'mixLinkRequest', pressValue(), guard)
+	requireSendNotBorrowed(dev, source, output)
+	let monitorChanged = false
+	try {
+		if (state === 'off') {
+			await dev.write(p, 'mixDisabled', V.bool(true), guard)
+			monitorChanged = output < 4
+			await dev.write(p, 'mixMute', V.bool(true), guard)
+			guard()
+			dev.reconcileHeadphoneMute?.(output, source)
+		} else if (state === 'link') {
+			await dev.write(p, 'mixDisabled', V.bool(false), guard)
+			monitorChanged = output < 4
+			await dev.write(p, 'mixMute', V.bool(false), guard)
+			guard()
+			dev.reconcileHeadphoneMute?.(output, source)
+			await dev.write(p, 'mixLinkRequest', pressValue(), guard)
+			guard()
+			dev.tree.getByPath(p)?.properties.set('mixLink', V.bool(true))
+		} else {
+			await dev.write(p, 'mixUnlinkRequest', pressValue(), guard)
+			guard()
+			dev.tree.getByPath(p)?.properties.set('mixLink', V.bool(false))
+		}
 		guard()
-		dev.tree.getByPath(p)?.properties.set('mixLink', V.bool(true))
-	} else {
-		await dev.write(p, 'mixUnlinkRequest', pressValue(), guard)
-		guard()
-		dev.tree.getByPath(p)?.properties.set('mixLink', V.bool(false))
+		dev.emit('update', 'strips')
+	} finally {
+		if (monitorChanged) dev.emit('update', 'monitor')
 	}
-	guard()
-	dev.emit('update', 'strips')
 }
 
 /** @param {import('./device.js').RodecasterDevice} dev @param {number} source @param {number} output @param {number} level 0..1 */
@@ -154,6 +189,7 @@ export async function writeCellLevel(dev, source, output, level, guard) {
 	guard()
 	validateLevel(level)
 	const p = cellPath(dev, source, output)
+	requireSendNotBorrowed(dev, source, output)
 	const cur = parseMixLevel(dev.propString(p, 'mixLevelWithAnchor')) ?? { level: 0, anchor: 0 }
 	await dev.write(p, 'mixLevelWithAnchor', V.string(formatMixLevel(clamp01(level), cur.anchor)), guard)
 	guard()

@@ -210,8 +210,11 @@ export class DeskApiResources {
 			throw routingError('ensureCustom must be a boolean')
 		// Check every field and both indices before ensureCustom can mutate the desk.
 		const cell = this.cell(output, source)
-		if (body.ensureCustom) await this.routing.setMode(cell.output, 2)
-		await this.routing.setCell(cell.source, cell.output, { state: body.state, level: body.level })
+		await this.routing.setCell(cell.source, cell.output, {
+			state: body.state,
+			level: body.level,
+			ensureCustom: body.ensureCustom,
+		})
 		return this.cell(output, source)
 	}
 

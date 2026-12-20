@@ -753,6 +753,14 @@ export class RodecasterDevice extends EventEmitter {
 		for (const i of [...this.borrowed.keys()]) await this._releaseStrip(i, guard)
 	}
 
+	/** True when a channel strip currently borrows this send from its fader. @param {number} source @param {number} output */
+	isSendBorrowed(source, output) {
+		for (const entry of this.borrowed.values()) {
+			if (entry.source === source && entry.mixes.includes(output)) return true
+		}
+		return false
+	}
+
 	/** @returns {Array<RecoveryEntry & { strip: number }>} */
 	borrowedList() {
 		return [...this.borrowed.entries()].map(([strip, e]) => ({
@@ -1000,6 +1008,31 @@ export class RodecasterDevice extends EventEmitter {
 		} finally {
 			this.emit('update', 'monitor')
 		}
+	}
+
+	/**
+	 * Reconcile headphone-mute ownership after a routing write sets `mixMute`
+	 * directly on a headphone bus (outputs 0..3 -> headphones 1..4).
+	 * @param {number} output 0-based mix output
+	 * @param {number} source 0-based source index
+	 */
+	reconcileHeadphoneMute(output, source) {
+		const headphone = output + 1
+		if (!Number.isInteger(headphone) || headphone < 1 || headphone > 4) return
+		const sources = this.headphoneMutes.get(headphone)
+		if (!sources) return
+		const removed = sources.delete(source)
+		let deletedBus = false
+		if (sources.size === 0) {
+			const hasHandMuted =
+				this.headphoneMixMuted(headphone) &&
+				this.headphoneMixCells(headphone).some((c) => !c.disabled && c.muted !== false)
+			if (!hasHandMuted) {
+				this.headphoneMutes.delete(headphone)
+				deletedBus = true
+			}
+		}
+		if (removed || deletedBus) this.emit('headphoneMutes', this.headphoneMuteList())
 	}
 
 	/** @param {number | (() => number)} level 0..1 */

@@ -160,7 +160,7 @@ const errors = {
 	400: 'Invalid JSON, body, parameter or unavailable routing edit. Select Custom before editing routing cells.',
 	401: 'Missing or incorrect API key. Supply Authorization: Bearer <key> or X-API-Key: <key>.',
 	404: 'Route or saved routing preset not found.',
-	409: 'Conflict: channel level control is disabled, or a routing preset name already exists.',
+	409: 'Conflict: channel level control is disabled, a channel is currently borrowed, or a routing preset name already exists.',
 	413: 'Request body exceeds 64 KiB (65,536 bytes).',
 	503: 'Desk disconnected or its connection changed while processing the request.',
 	500: 'The request could not be completed.',
@@ -224,6 +224,7 @@ add('patch', '/routing/outputs/{output}/sources/{source}', 'Change a routing sou
 	example: { state: 'unlink', level: 0.5, ensureCustom: true },
 	description:
 		'Supply state, level, or both. The output must be Custom; otherwise the error asks to select Custom first. ensureCustom: true selects Custom before editing. Routing writes use the same queue as Companion routing actions and the routing page.',
+	conflict: true,
 })
 add('get', '/routing/presets', 'Saved routing presets and the matching name', 'Presets')
 const nameBody = request({ name: { type: 'string', minLength: 1, maxLength: 80 } })
@@ -233,7 +234,10 @@ add('post', '/routing/presets', 'Save current routing as a named preset', 'Prese
 	status: 201,
 	conflict: true,
 })
-add('post', '/routing/presets/{idOrName}/load', 'Load a saved routing preset', 'LoadedPreset', emptyBody)
+add('post', '/routing/presets/{idOrName}/load', 'Load a saved routing preset', 'LoadedPreset', {
+	...emptyBody,
+	conflict: true,
+})
 add('patch', '/routing/presets/{idOrName}', 'Rename a routing preset', 'Presets', {
 	body: nameBody,
 	example: { name: 'Podcast live' },
