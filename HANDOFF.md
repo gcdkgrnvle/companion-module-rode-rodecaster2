@@ -8,6 +8,7 @@ Lets Tony control his RØDECaster Pro II audio desk from Stream Deck through Bit
 
 ## Where things stand
 
+- 2026-12-20 (Claude, branch `claude/fix-main-tests-2026-12-20`, not merged): `yarn test` ran no tests on Node 24 (`node --test test/` treats the folder as a module: MODULE_NOT_FOUND); the script now passes the glob `test/**/*.test.js` (552 tests pass, format check passes).
 - Controls, individual headphone mute, the browser routing page and saved routing setups are implemented.
 - The current branch is `codex/desk-api`; it adds a key-protected web interface for other apps, including full desk-state replies.
 - 2026-12-13: `main` now holds both versions (merge `acd6dff`, 551 tests and the format check pass): every desk write, including the web interface, routing page, saved setups and Bluetooth mute, runs on one write queue, and pad presses use the press/release transactions. Not yet on the desk: the checkout on claude stays on `codex/desk-api` so the developer module on cachyos keeps running the tested code until a desk check.

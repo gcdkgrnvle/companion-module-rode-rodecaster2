@@ -5,7 +5,7 @@
 	"scripts": {
 		"format": "prettier -w .",
 		"package": "companion-module-build",
-		"test": "node --test test/",
+		"test": "node --test \"test/**/*.test.js\"",
 		"lint": "prettier -c ."
 	},
 	"license": "MIT",
